@@ -292,3 +292,50 @@ func (w *NodeController) releaseColdStarts(ctx context.Context, pod *corev1.Pod,
 		w.finishedRestoreDestinations.Store(restoreContainerKey(pod.UID, result.destination), result)
 	}
 }
+
+// heldForColdStart is the error of a destination held for a cold start. It reads
+// as the failure it wraps.
+type heldForColdStart struct {
+	err error
+	// pid is the proxy PID that was checked.
+	pid int
+	// release ends the restore the old way. It is nil for a refused destination.
+	release func(ctx context.Context)
+}
+
+func (e *heldForColdStart) Error() string { return e.err.Error() }
+func (e *heldForColdStart) Unwrap() error { return e.err }
+
+// failOrHold holds the destination for a cold start if it can, and otherwise
+// ends it the old way.
+func (op *restoreOperation) failOrHold(ctx context.Context, restoreErr error) error {
+	if held := op.holdForColdStart(ctx, restoreErr, true); held != nil {
+		return held
+	}
+	return op.failRestore(ctx, restoreErr)
+}
+
+// holdForColdStart returns the hold, or nil when the restore ends the old way.
+// A Pod that asked and cannot get one gets an event. releasable is false for a
+// refused destination: its placeholder keeps running.
+func (op *restoreOperation) holdForColdStart(ctx context.Context, restoreErr error, releasable bool) error {
+	policy, err := podcontract.RestoreFailurePolicyFromAnnotations(op.pod.Annotations)
+	if err != nil {
+		op.log.Error(err, "Using the default restore failure policy")
+	}
+	state := op.newColdStartState(ctx, policy, restoreErr)
+	if !state.canColdStart() {
+		op.controller.reportColdStartBlocked(ctx, op.pod, op.destination, state)
+		return nil
+	}
+	op.log.Info("Holding the container for a cold start", "pid", state.proxyPID)
+	held := &heldForColdStart{err: restoreErr, pid: state.proxyPID}
+	if releasable {
+		held.release = func(ctx context.Context) {
+			if got := op.failRestore(ctx, restoreErr); got != restoreErr {
+				op.log.Error(got, "Failed to end the restore after its cold start could not start")
+			}
+		}
+	}
+	return held
+}
