@@ -1334,7 +1334,8 @@ func (w *NodeController) restoreDestinationOnce(
 		var held *heldForColdStart
 		if errors.As(err, &held) {
 			result.coldStart.pid = held.pid
-			result.coldStart.release = held.release
+			result.coldStart.containerID = held.containerID
+			result.coldStart.restoreErr = held.err
 		}
 		var incompatible *compat.IncompatibleError
 		if errors.As(err, &incompatible) {

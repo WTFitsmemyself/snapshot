@@ -358,8 +358,9 @@ type heldForColdStart struct {
 	err error
 	// pid is the proxy PID that was checked.
 	pid int
-	// release ends the restore the old way. It is nil for a refused destination.
-	release func(ctx context.Context)
+	// containerID is the container to end the old way if the cold start cannot
+	// start. It is empty for a refused destination: its placeholder keeps running.
+	containerID string
 }
 
 func (e *heldForColdStart) Error() string { return e.err.Error() }
@@ -390,11 +391,7 @@ func (op *restoreOperation) holdForColdStart(ctx context.Context, restoreErr err
 	op.log.Info("Holding the container for a cold start", "pid", state.proxyPID)
 	held := &heldForColdStart{err: restoreErr, pid: state.proxyPID}
 	if releasable {
-		held.release = func(ctx context.Context) {
-			if got := op.failRestore(ctx, restoreErr); got != restoreErr {
-				op.log.Error(got, "Failed to end the restore after its cold start could not start")
-			}
-		}
+		held.containerID = op.containerID
 	}
 	return held
 }
