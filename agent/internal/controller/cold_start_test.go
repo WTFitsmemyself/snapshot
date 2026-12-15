@@ -467,11 +467,23 @@ func TestWithFallbackFailedSentence(t *testing.T) {
 		withFallbackFailedSentence("It failed.", []coldStartFailure{{destination: "a", cause: "x"}, {destination: "b", cause: "y"}}, 2))
 }
 
-// heldColdStartHarness records the triggers the pass writes, the Pod condition
-// at each write, and the destinations it releases.
-
 func coldStartTestPod() *corev1.Pod {
 	return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "restore-pod", Namespace: "ns", UID: "uid-1"}}
+}
+
+// requestColdStartTestController returns a Pod and a controller whose write of
+// the cold-start file is write. A cold start never writes through the node's Pod
+// directory, because no proxy reads the file there, so that path fails the test.
+func requestColdStartTestController(t *testing.T, write func(pid int, name string, contents []byte) error) (*corev1.Pod, *NodeController) {
+	t.Helper()
+	pod := coldStartTestPod()
+	w := makeTestController(t, pod)
+	w.writeControlSentinelFn = write
+	w.writePodControlSentinelFn = func(string, string, string, []byte) error {
+		t.Error("a cold start must not write through the node's Pod directory")
+		return nil
+	}
+	return pod, w
 }
 
 // eventMessages returns the messages of the Pod's events by reason.
@@ -487,21 +499,15 @@ func eventMessages(t *testing.T, w *NodeController) map[string][]string {
 }
 
 func TestRequestColdStartWritesAnEmptyFileOnceToTheCheckedProxy(t *testing.T) {
-	pod := coldStartTestPod()
-	w := makeTestController(t, pod)
 	var gotPID int
 	var gotName string
 	var gotContents []byte
 	calls := 0
-	w.writeControlSentinelFn = func(pid int, name string, contents []byte) error {
+	pod, w := requestColdStartTestController(t, func(pid int, name string, contents []byte) error {
 		calls++
 		gotPID, gotName, gotContents = pid, name, contents
 		return nil
-	}
-	w.writePodControlSentinelFn = func(string, string, string, []byte) error {
-		t.Error("a cold start must not write through the node's Pod directory")
-		return nil
-	}
+	})
 
 	require.NoError(t, w.requestColdStart(context.Background(), pod, "main", 4242, "the checkpoint is missing"))
 
@@ -517,18 +523,12 @@ func TestRequestColdStartWritesAnEmptyFileOnceToTheCheckedProxy(t *testing.T) {
 }
 
 func TestRequestColdStartReportsAFailedWriteAndDoesNotRetry(t *testing.T) {
-	pod := coldStartTestPod()
-	w := makeTestController(t, pod)
 	writeErr := errors.New("no space left on device")
 	calls := 0
-	w.writeControlSentinelFn = func(int, string, []byte) error {
+	pod, w := requestColdStartTestController(t, func(int, string, []byte) error {
 		calls++
 		return writeErr
-	}
-	w.writePodControlSentinelFn = func(string, string, string, []byte) error {
-		t.Error("a cold start must not fall back to the node's Pod directory")
-		return nil
-	}
+	})
 
 	err := w.requestColdStart(context.Background(), pod, "main", 4242, "the checkpoint is missing")
 
@@ -575,35 +575,51 @@ func TestReportColdStartBlockedSaysWhyOnlyForAPodThatAsked(t *testing.T) {
 	}
 }
 
+// heldColdStartHarness records the triggers the pass writes, the Pod condition
+// at each write, and the destinations it ends the old way. A destination is ended
+// the old way when its container is killed.
 type heldColdStartHarness struct {
 	*gatedRestore
 	writes     []string
 	conditions []string
 	released   []string
 	failPIDs   map[int]error
+	// destinations maps the PID of a held container to its destination.
+	destinations map[int]string
 }
 
 func newHeldColdStartHarness(t *testing.T) *heldColdStartHarness {
 	t.Helper()
-	h := &heldColdStartHarness{gatedRestore: newGatedRestore(t), failPIDs: map[int]error{}}
+	h := &heldColdStartHarness{gatedRestore: newGatedRestore(t), failPIDs: map[int]error{}, destinations: map[int]string{}}
 	h.controller.writeControlSentinelFn = func(pid int, name string, _ []byte) error {
+		if name != podcontract.ColdStartFile {
+			// The restore-failed marker of a destination that is ended the old way.
+			return nil
+		}
 		h.writes = append(h.writes, fmt.Sprintf("%d %s", pid, name))
 		h.conditions = append(h.conditions, string(lastPodStatusApply(t, h.controller).GetPatch()))
 		return h.failPIDs[pid]
 	}
+	h.controller.sendSignalFn = func(_ logr.Logger, pid int, _ syscall.Signal, _ string) error {
+		h.released = append(h.released, h.destinations[pid])
+		return nil
+	}
+	h.controller.runtime.(*fakeRuntime).resolveContainerPID = 1
+	h.controller.runtime.(*fakeRuntime).resolveContainerPIDs = map[string]int{}
 	return h
 }
 
-// held is a destination that failed and is held to cold start.
+// held is a destination that failed and is held to cold start. Its container is
+// the one the pass ends the old way if the cold start cannot start.
 func (h *heldColdStartHarness) held(destination string, pid int) restoreResult {
+	containerID := "container-" + destination
+	h.controller.runtime.(*fakeRuntime).resolveContainerPIDs[containerID] = pid
+	h.destinations[pid] = destination
 	return restoreResult{
 		destination: destination,
 		state:       restoreResultFailed,
 		reason:      "boom",
-		coldStart: coldStartTask{
-			pid:     pid,
-			release: func(context.Context) { h.released = append(h.released, destination) },
-		},
+		coldStart:   coldStartTask{pid: pid, containerID: containerID, restoreErr: errors.New("boom")},
 	}
 }
 
@@ -635,6 +651,8 @@ func TestPassPublishesTheConditionBeforeItWritesTheTrigger(t *testing.T) {
 	assert.Contains(t, condition.Message, "main: boom. Falling back to the container command.")
 	assert.Empty(t, h.released, "a cold start releases nothing")
 	assert.Len(t, h.events(t, coldStartRequestedReason), 1)
+	assert.Len(t, h.events(t, podcontract.RestoreReasonFailed), 1,
+		"the condition was published before the trigger, and its event still follows")
 	assert.Empty(t, h.events(t, coldStartNotPossibleReason))
 	assert.True(t, h.stored("main").coldStart.requested)
 }
@@ -666,8 +684,25 @@ func TestPassEndsADestinationAsBeforeWhenItsTriggerCannotBeWritten(t *testing.T)
 		condition.Message, "the condition must not promise a cold start that does not happen")
 	assert.Empty(t, h.events(t, coldStartRequestedReason))
 	assert.Len(t, h.events(t, coldStartNotPossibleReason), 1)
+	assert.Len(t, h.events(t, podcontract.RestoreReasonFailed), 1, "one event for the verdict that was recorded last")
 	assert.Zero(t, h.stored("main").coldStart.pid)
 	assert.NotEmpty(t, h.stored("main").coldStart.failure)
+}
+
+func TestPassEndsNothingForARefusedDestinationWhenItsTriggerCannotBeWritten(t *testing.T) {
+	h := newHeldColdStartHarness(t)
+	h.failPIDs[77] = errors.New("no space left on device")
+	refused := h.held("main", 77)
+	refused.state = restoreResultIncompatible
+	// A refused destination never started a restore, so it has no container to end.
+	refused.coldStart.containerID = ""
+
+	h.record(refused)
+
+	assert.Empty(t, h.released, "the container keeps running, as it does for a refusal today")
+	assert.Contains(t, h.condition(t).Message,
+		"Fallback could not be prepared: write the cold-start request: no space left on device.")
+	assert.Zero(t, h.stored("main").coldStart.pid)
 }
 
 func TestPassKeepsTheColdStartOfOneDestinationWhenAnotherTriggerFails(t *testing.T) {
