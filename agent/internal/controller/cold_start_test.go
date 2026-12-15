@@ -1064,3 +1064,49 @@ func TestFindFallbackSentence(t *testing.T) {
 	_, found = findFallbackSentence("x. Fallback could not be prepared: late.")
 	assert.False(t, found)
 }
+
+func TestSkipRequestDoesNotReopenAPodThatColdStarted(t *testing.T) {
+	refused := "Refused restore; this node cannot run the checkpoint: memory-limit: source 2Gi, target 1Gi"
+	cases := []struct {
+		name    string
+		reason  string
+		message string
+		skip    bool
+		want    bool
+	}{
+		{name: "refused, and asked to skip", reason: podcontract.RestoreReasonIncompatible, message: refused, skip: true, want: true},
+		{name: "refused, and did not ask", reason: podcontract.RestoreReasonIncompatible, message: refused},
+		{
+			name:    "refused and cold started",
+			reason:  podcontract.RestoreReasonIncompatible,
+			message: refused + ". " + fallbackSentence + ".",
+			skip:    true,
+		},
+		{
+			name:    "refused, and the cold start could not start",
+			reason:  podcontract.RestoreReasonIncompatible,
+			message: refused + ". " + fallbackFailedSentence + ": no space left.",
+			skip:    true,
+			want:    true,
+		},
+		{name: "failed, and asked to skip", reason: podcontract.RestoreReasonFailed, message: "boom", skip: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pod := coldStartTestPod()
+			pod.Annotations = map[string]string{}
+			if tc.skip {
+				pod.Annotations[podcontract.SkipCompatCheckAnnotation] = "true"
+			}
+			pod.Status.Conditions = []corev1.PodCondition{{
+				Type:    corev1.PodConditionType(podcontract.RestoredCondition),
+				Status:  corev1.ConditionFalse,
+				Reason:  tc.reason,
+				Message: tc.message,
+			}}
+			w := makeTestController(t, pod)
+
+			assert.Equal(t, tc.want, w.skipRequestedAfterRefusal(pod))
+		})
+	}
+}

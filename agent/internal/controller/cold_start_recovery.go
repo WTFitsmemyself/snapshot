@@ -43,6 +43,18 @@ func findFallbackSentence(message string) (fallbackMark, bool) {
 	return mark, true
 }
 
+// coldStarted reports a Pod whose Restored condition has the fallback sentence:
+// at least one destination was held for a cold start, and may now run its own
+// command.
+func coldStarted(pod *corev1.Pod) bool {
+	condition := findRestoredCondition(pod)
+	if condition == nil {
+		return false
+	}
+	_, found := findFallbackSentence(condition.Message)
+	return found
+}
+
 // recoveredMessage rewrites the message after a restart. Kept destinations keep
 // the fallback sentence, released ones get the failure sentence, and the rest
 // of the message stays.
